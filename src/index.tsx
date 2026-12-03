@@ -1,0 +1,152 @@
+import { callable, definePlugin } from "@decky/api";
+import { PanelSection, PanelSectionRow, staticClasses } from "@decky/ui";
+import { useEffect, useState } from "react";
+import { FaBatteryHalf } from "react-icons/fa";
+
+interface Battery {
+  path: string;
+  model: string;
+  type: string;
+  state?: string;
+  percentage?: number;
+  coarse: boolean;
+  level?: string;
+  serial?: string;
+}
+
+// Steam's internal EControllerType values, used to pick the toast icon.
+// TODO: fill in the Xbox values once confirmed on the device.
+const TOAST_CONTROLLER_TYPE: Record<string, number> = {
+  default: 45,
+};
+
+const LOW_PCT = 20;
+const CRITICAL_PCT = 5;
+
+const notified = new Map<string, number>();
+
+function severity(b: Battery): number {
+  if (b.state === "charging" || b.state === "fully-charged") return 0;
+  if (b.coarse) {
+    if (b.level === "critical") return 2;
+    if (b.level === "low") return 1;
+    return 0;
+  }
+  if (b.percentage === undefined) return 0;
+  if (b.percentage <= CRITICAL_PCT) return 2;
+  if (b.percentage < LOW_PCT) return 1;
+  return 0;
+}
+
+function trackedBySteam(b: Battery): boolean {
+  const list: any[] = (window as any).ControllerStore?.m_controllerList ?? [];
+  const model = b.model.toLowerCase();
+  const serial = (b.serial ?? "").toLowerCase();
+  return list.some((c) => {
+    const name = String(c.strName ?? c.strControllerName ?? "").toLowerCase();
+    const macs: string[] = (c.vecMacAddrs ?? []).map((m: any) => String(m).toLowerCase());
+    return (name && name === model) || (serial && macs.includes(serial));
+  });
+}
+
+function checkLowBattery(batteries: Battery[]) {
+  const store = (window as any).NotificationStore;
+  for (const b of batteries) {
+    if (b.type !== "gaming-input" || trackedBySteam(b)) {
+      notified.delete(b.path);
+      continue;
+    }
+    const sev = severity(b);
+    const prev = notified.get(b.path) ?? 0;
+    if (sev > prev) {
+      const pct = sev === 2 ? CRITICAL_PCT / 100 : LOW_PCT / 100;
+      const type = TOAST_CONTROLLER_TYPE[b.model] ?? TOAST_CONTROLLER_TYPE.default;
+      try {
+        store?.ControllerLowBatteryNotification(type, pct);
+      } catch (e) {
+        console.error("UPower Batteries: toast failed", e);
+      }
+    }
+    notified.set(b.path, sev);
+  }
+}
+
+const LEVELS: Record<string, string> = {
+  critical: "Critical",
+  low: "Low",
+  normal: "Normal",
+  high: "High",
+  full: "Full",
+};
+
+const getBatteries = callable<[], Battery[]>("get_batteries");
+
+function Content() {
+  const [batteries, setBatteries] = useState<Battery[] | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    const refresh = async () => {
+      try {
+        const b = await getBatteries();
+        if (alive) setBatteries(b);
+      } catch (e) {
+        console.error("UPower Batteries:", e);
+      }
+    };
+    refresh();
+    const id = setInterval(refresh, 10000);
+    return () => {
+      alive = false;
+      clearInterval(id);
+    };
+  }, []);
+
+  return (
+    <PanelSection title="Devices">
+      {batteries === null && <PanelSectionRow>Loading…</PanelSectionRow>}
+      {batteries?.length === 0 && (
+        <PanelSectionRow>No device batteries found</PanelSectionRow>
+      )}
+      {batteries?.map((b) => (
+        <PanelSectionRow key={b.path}>
+          <div style={{ display: "flex", justifyContent: "space-between", width: "100%" }}>
+            <span>{b.model}</span>
+            <span>
+              {b.coarse
+                ? `${LEVELS[b.level ?? ""] ?? b.level}${
+                    b.percentage !== undefined ? ` (~${Math.round(b.percentage)}%)` : ""
+                  }`
+                : b.percentage !== undefined
+                  ? `${Math.round(b.percentage)}%`
+                  : ""}
+              {b.state === "charging" ? " ⚡" : ""}
+            </span>
+          </div>
+        </PanelSectionRow>
+      ))}
+    </PanelSection>
+  );
+}
+
+export default definePlugin(() => {
+  const poll = async () => {
+    try {
+      checkLowBattery(await getBatteries());
+    } catch (e) {
+      console.error("UPower Batteries:", e);
+    }
+  };
+  poll();
+  const id = setInterval(poll, 30000);
+
+  return {
+    name: "UPower Batteries",
+    titleView: <div className={staticClasses.Title}>UPower Batteries</div>,
+    content: <Content />,
+    icon: <FaBatteryHalf />,
+    onDismount() {
+      clearInterval(id);
+    },
+  };
+});

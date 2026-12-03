@@ -1,0 +1,11 @@
+{
+  "name": "UPower Batteries",
+  "author": "k8ie",
+  "flags": ["root"],
+  "api_version": 1,
+  "publish": {
+    "tags": ["battery", "controller", "upower"],
+    "description": "Shows battery levels of peripherals (controllers, mice, etc.) reported by UPower.",
+    "image": ""
+  }
+}
