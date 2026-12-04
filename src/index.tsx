@@ -15,9 +15,10 @@ interface Battery {
 }
 
 // Steam's internal EControllerType values, used to pick the toast icon.
-// TODO: fill in the Xbox values once confirmed on the device.
 const TOAST_CONTROLLER_TYPE: Record<string, number> = {
-  default: 45,
+  default: 32,
+  "Xbox 360 Wireless Controller": 31,
+  "Microsoft Xbox Controller": 32,
 };
 
 const LOW_PCT = 20;
@@ -38,15 +39,17 @@ function severity(b: Battery): number {
   return 0;
 }
 
+// Steam only reports real battery levels for controllers it can match by MAC
+// address (e.g. DualSense over Bluetooth); the others sit at a placeholder 100%.
 function trackedBySteam(b: Battery): boolean {
+  const serial = (b.serial ?? "").toLowerCase().replace(/[^0-9a-f]/g, "");
+  if (!serial) return false;
   const list: any[] = (window as any).ControllerStore?.m_controllerList ?? [];
-  const model = b.model.toLowerCase();
-  const serial = (b.serial ?? "").toLowerCase();
-  return list.some((c) => {
-    const name = String(c.strName ?? c.strControllerName ?? "").toLowerCase();
-    const macs: string[] = (c.vecMacAddrs ?? []).map((m: any) => String(m).toLowerCase());
-    return (name && name === model) || (serial && macs.includes(serial));
-  });
+  return list.some((c) =>
+    (c.vecMacAddrs ?? []).some(
+      (m: any) => String(m).toLowerCase().replace(/[^0-9a-f]/g, "") === serial
+    )
+  );
 }
 
 function checkLowBattery(batteries: Battery[]) {
