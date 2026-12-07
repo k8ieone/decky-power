@@ -212,13 +212,39 @@ function formatLevel(b: Battery): string {
   return `${b.percentage !== undefined ? `${Math.round(b.percentage)}%` : ""}${state}`;
 }
 
+// Three glow pulses, then a fade back to the normal row. Two identical copies
+// let a repeat match restart the animation by switching its name.
+const AURA_MS = 6000;
+const AURA_CSS = `
+@keyframes upower-aura-a {
+  0%   { box-shadow: 0 0 6px 1px rgba(26, 159, 255, 0.45); background-color: rgba(26, 159, 255, 0.28); border-left-color: #1a9fff; }
+  12.5% { box-shadow: 0 0 16px 3px rgba(26, 159, 255, 0.85); background-color: rgba(26, 159, 255, 0.4); border-left-color: #1a9fff; }
+  25%  { box-shadow: 0 0 6px 1px rgba(26, 159, 255, 0.45); background-color: rgba(26, 159, 255, 0.28); border-left-color: #1a9fff; }
+  37.5% { box-shadow: 0 0 16px 3px rgba(26, 159, 255, 0.85); background-color: rgba(26, 159, 255, 0.4); border-left-color: #1a9fff; }
+  50%  { box-shadow: 0 0 6px 1px rgba(26, 159, 255, 0.45); background-color: rgba(26, 159, 255, 0.28); border-left-color: #1a9fff; }
+  62.5% { box-shadow: 0 0 16px 3px rgba(26, 159, 255, 0.85); background-color: rgba(26, 159, 255, 0.4); border-left-color: #1a9fff; }
+  75%  { box-shadow: 0 0 6px 1px rgba(26, 159, 255, 0.45); background-color: rgba(26, 159, 255, 0.28); border-left-color: #1a9fff; }
+  100% { box-shadow: 0 0 0 0 rgba(26, 159, 255, 0); background-color: rgba(255, 255, 255, 0.06); border-left-color: transparent; }
+}
+@keyframes upower-aura-b {
+  0%   { box-shadow: 0 0 6px 1px rgba(26, 159, 255, 0.45); background-color: rgba(26, 159, 255, 0.28); border-left-color: #1a9fff; }
+  12.5% { box-shadow: 0 0 16px 3px rgba(26, 159, 255, 0.85); background-color: rgba(26, 159, 255, 0.4); border-left-color: #1a9fff; }
+  25%  { box-shadow: 0 0 6px 1px rgba(26, 159, 255, 0.45); background-color: rgba(26, 159, 255, 0.28); border-left-color: #1a9fff; }
+  37.5% { box-shadow: 0 0 16px 3px rgba(26, 159, 255, 0.85); background-color: rgba(26, 159, 255, 0.4); border-left-color: #1a9fff; }
+  50%  { box-shadow: 0 0 6px 1px rgba(26, 159, 255, 0.45); background-color: rgba(26, 159, 255, 0.28); border-left-color: #1a9fff; }
+  62.5% { box-shadow: 0 0 16px 3px rgba(26, 159, 255, 0.85); background-color: rgba(26, 159, 255, 0.4); border-left-color: #1a9fff; }
+  75%  { box-shadow: 0 0 6px 1px rgba(26, 159, 255, 0.45); background-color: rgba(26, 159, 255, 0.28); border-left-color: #1a9fff; }
+  100% { box-shadow: 0 0 0 0 rgba(26, 159, 255, 0); background-color: rgba(255, 255, 255, 0.06); border-left-color: transparent; }
+}
+`;
+
 function DeviceRow({
   battery,
   matched,
   onSelect,
 }: {
   battery: Battery;
-  matched: boolean;
+  matched: number | null;
   onSelect: () => void;
 }) {
   const [focused, setFocused] = useState(false);
@@ -236,13 +262,13 @@ function DeviceRow({
         padding: "8px 12px",
         marginBottom: "4px",
         borderRadius: "4px",
-        background: matched
-          ? "rgba(26, 159, 255, 0.35)"
-          : focused
-            ? "rgba(255, 255, 255, 0.22)"
-            : "rgba(255, 255, 255, 0.06)",
+        background: focused ? "rgba(255, 255, 255, 0.22)" : "rgba(255, 255, 255, 0.06)",
+        animation:
+          matched !== null
+            ? `upower-aura-${matched % 2 ? "a" : "b"} ${AURA_MS}ms ease-in-out 1 both`
+            : "none",
         outline: focused ? "2px solid rgba(255, 255, 255, 0.8)" : "2px solid transparent",
-        borderLeft: matched ? "4px solid #1a9fff" : "4px solid transparent",
+        borderLeft: "4px solid transparent",
         transition: "background 0.1s, outline-color 0.1s",
       }}
     >
@@ -321,7 +347,13 @@ function FindMyControllerButton({
 
 function Content() {
   const [batteries, setBatteries] = useState<Battery[] | null>(null);
-  const [matched, setMatched] = useState<string | null>(null);
+  const [matched, setMatched] = useState<{ event: string; n: number } | null>(null);
+
+  useEffect(() => {
+    if (!matched) return;
+    const id = setTimeout(() => setMatched(null), AURA_MS + 200);
+    return () => clearTimeout(id);
+  }, [matched]);
 
   useEffect(() => {
     let alive = true;
@@ -343,6 +375,7 @@ function Content() {
 
   return (
     <PanelSection title="Devices">
+      <style>{AURA_CSS}</style>
       {batteries === null && <PanelSectionRow>Loading…</PanelSectionRow>}
       {batteries?.length === 0 && (
         <PanelSectionRow>No device batteries found</PanelSectionRow>
@@ -352,7 +385,7 @@ function Content() {
           <FindMyControllerButton
             events={batteries.flatMap((b) => (b.event ? [b.event] : []))}
             onFound={(event) => {
-              setMatched(event);
+              setMatched((m) => ({ event, n: (m?.n ?? 0) + 1 }));
               const hit = batteries.find((b) => b.event === event);
               if (hit) identify(hit, batteries);
             }}
@@ -363,7 +396,7 @@ function Content() {
         <PanelSectionRow key={b.path}>
           <DeviceRow
             battery={b}
-            matched={!!b.event && b.event === matched}
+            matched={b.event && b.event === matched?.event ? matched.n : null}
             onSelect={() => identify(b, batteries)}
           />
         </PanelSectionRow>
