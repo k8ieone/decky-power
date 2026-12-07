@@ -165,10 +165,16 @@ async function identify(b: Battery, all: Battery[]) {
   }
 }
 
+// UPower's device type isn't always set for gamepads (some pads report a plain
+// "battery"), so a force-feedback input node counts as a controller too.
+function isController(b: Battery): boolean {
+  return b.type === "gaming-input" || !!b.event;
+}
+
 function checkLowBattery(batteries: Battery[]) {
   const store = (window as any).NotificationStore;
   for (const b of batteries) {
-    if (b.type !== "gaming-input" || trackedBySteam(b)) {
+    if (!isController(b) || trackedBySteam(b)) {
       notified.delete(b.path);
       continue;
     }
@@ -245,7 +251,7 @@ function DeviceRow({
 }: {
   battery: Battery;
   matched: number | null;
-  onSelect: () => void;
+  onSelect?: () => void;
 }) {
   const [focused, setFocused] = useState(false);
   return (
@@ -373,42 +379,56 @@ function Content() {
     };
   }, []);
 
+  const controllers = batteries?.filter(isController) ?? [];
+  const others = batteries?.filter((b) => !isController(b)) ?? [];
+
   return (
-    <PanelSection title="Devices">
+    <>
       <style>{AURA_CSS}</style>
-      {batteries === null && <PanelSectionRow>Loading…</PanelSectionRow>}
-      {batteries?.length === 0 && (
-        <PanelSectionRow>No device batteries found</PanelSectionRow>
+      <PanelSection title="Controllers">
+        {batteries === null && <PanelSectionRow>Loading…</PanelSectionRow>}
+        {batteries !== null && controllers.length === 0 && (
+          <PanelSectionRow>No controllers found</PanelSectionRow>
+        )}
+        {controllers.some((b) => b.event) && (
+          <PanelSectionRow>
+            <FindMyControllerButton
+              events={controllers.flatMap((b) => (b.event ? [b.event] : []))}
+              onFound={(event) => {
+                setMatched((m) => ({ event, n: (m?.n ?? 0) + 1 }));
+                const hit = controllers.find((b) => b.event === event);
+                if (hit && batteries) identify(hit, batteries);
+              }}
+            />
+          </PanelSectionRow>
+        )}
+        {controllers.map((b) => (
+          <PanelSectionRow key={b.path}>
+            <DeviceRow
+              battery={b}
+              matched={b.event && b.event === matched?.event ? matched.n : null}
+              onSelect={() => batteries && identify(b, batteries)}
+            />
+          </PanelSectionRow>
+        ))}
+        {controllers.length > 0 && (
+          <PanelSectionRow>
+            <div style={{ fontSize: "12px", opacity: 0.6 }}>
+              Select a controller to make it rumble briefly.
+            </div>
+          </PanelSectionRow>
+        )}
+      </PanelSection>
+      {others.length > 0 && (
+        <PanelSection title="Other devices">
+          {others.map((b) => (
+            <PanelSectionRow key={b.path}>
+              <DeviceRow battery={b} matched={null} />
+            </PanelSectionRow>
+          ))}
+        </PanelSection>
       )}
-      {!!batteries?.some((b) => b.event) && (
-        <PanelSectionRow>
-          <FindMyControllerButton
-            events={batteries.flatMap((b) => (b.event ? [b.event] : []))}
-            onFound={(event) => {
-              setMatched((m) => ({ event, n: (m?.n ?? 0) + 1 }));
-              const hit = batteries.find((b) => b.event === event);
-              if (hit) identify(hit, batteries);
-            }}
-          />
-        </PanelSectionRow>
-      )}
-      {batteries?.map((b) => (
-        <PanelSectionRow key={b.path}>
-          <DeviceRow
-            battery={b}
-            matched={b.event && b.event === matched?.event ? matched.n : null}
-            onSelect={() => identify(b, batteries)}
-          />
-        </PanelSectionRow>
-      ))}
-      {!!batteries?.length && (
-        <PanelSectionRow>
-          <div style={{ fontSize: "12px", opacity: 0.6 }}>
-            Select a device to make it rumble briefly.
-          </div>
-        </PanelSectionRow>
-      )}
-    </PanelSection>
+    </>
   );
 }
 
