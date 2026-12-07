@@ -1,9 +1,133 @@
 import asyncio
+import fcntl
+import os
+import re
 import shutil
+import struct
+import time
 
 import decky
 
 SKIP = ("DisplayDevice", "line_power")
+
+
+def _has_ff(event: str) -> bool:
+    try:
+        with open(f"/sys/class/input/{event}/device/capabilities/ff") as f:
+            return any(int(w, 16) for w in f.read().split())
+    except (OSError, ValueError):
+        return False
+
+
+def _find_event(native_path: str) -> str | None:
+    """Follow the power supply's sysfs parent down to a force-feedback input node."""
+    base = os.path.realpath(f"/sys/class/power_supply/{native_path}/device")
+    if not os.path.isdir(base):
+        return None
+    root_depth = base.rstrip("/").count("/")
+    for dirpath, dirnames, _ in os.walk(base):
+        if dirpath.count("/") - root_depth >= 3:
+            dirnames[:] = []
+        for d in dirnames:
+            if re.fullmatch(r"event\d+", d) and _has_ff(d):
+                return f"/dev/input/{d}"
+    return None
+
+
+def _rumble(path: str, ms: int = 400) -> None:
+    fd = os.open(path, os.O_RDWR)
+    try:
+        effect = bytearray(48)  # struct ff_effect, 64-bit layout
+        struct.pack_into("<HhHHHHH", effect, 0, 0x50, -1, 0, 0, 0, ms, 0)
+        struct.pack_into("<HH", effect, 16, 0xC000, 0x8000)
+        fcntl.ioctl(fd, 0x40304580, effect, True)  # EVIOCSFF
+        effect_id = struct.unpack_from("<h", effect, 2)[0]
+        os.write(fd, struct.pack("llHHi", 0, 0, 0x15, effect_id, 1))
+        time.sleep(ms / 1000 + 0.1)
+        fcntl.ioctl(fd, 0x40044581, effect_id)  # EVIOCRMFF
+    finally:
+        os.close(fd)
+
+
+class PressListener:
+    """Watches pad event nodes for button presses and remembers the latest per pad."""
+
+    def __init__(self) -> None:
+        self.fds: dict[int, str] = {}
+        self.last: dict[str, float] = {}
+        self.waiters: list[asyncio.Future] = []
+
+    @property
+    def active(self) -> bool:
+        return bool(self.fds)
+
+    def start(self, events: list[str]) -> None:
+        self.stop()
+        loop = asyncio.get_running_loop()
+        for path in events:
+            if not re.fullmatch(r"/dev/input/event\d+", path):
+                continue
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError as e:
+                decky.logger.error(f"cannot open {path}: {e}")
+                continue
+            self.fds[fd] = path
+            loop.add_reader(fd, self._on_readable, fd)
+
+    def stop(self) -> None:
+        loop = asyncio.get_running_loop()
+        for fd in list(self.fds):
+            self._close(fd, loop)
+        self.last.clear()
+
+    def _close(self, fd: int, loop: asyncio.AbstractEventLoop) -> None:
+        loop.remove_reader(fd)
+        self.fds.pop(fd, None)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    def _on_readable(self, fd: int) -> None:
+        path = self.fds.get(fd)
+        if path is None:
+            return
+        try:
+            data = os.read(fd, 24 * 64)
+        except BlockingIOError:
+            return
+        except OSError:
+            self._close(fd, asyncio.get_running_loop())
+            return
+        for off in range(0, len(data) - 23, 24):
+            _, _, etype, code, value = struct.unpack_from("llHHi", data, off)
+            # Button down, or the D-pad hat leaving centre. Sticks and triggers are ignored.
+            if (etype == 1 and value == 1) or (etype == 3 and code in (16, 17) and value != 0):
+                self.last[path] = time.monotonic()
+                for w in self.waiters:
+                    if not w.done():
+                        w.set_result(path)
+                self.waiters.clear()
+
+    def recent(self, window: float) -> str | None:
+        now = time.monotonic()
+        fresh = [(t, p) for p, t in self.last.items() if now - t <= window]
+        return max(fresh)[1] if fresh else None
+
+    async def wait(self, timeout: float) -> str | None:
+        fut = asyncio.get_running_loop().create_future()
+        self.waiters.append(fut)
+        try:
+            return await asyncio.wait_for(fut, timeout)
+        except asyncio.TimeoutError:
+            return None
+        finally:
+            if fut in self.waiters:
+                self.waiters.remove(fut)
+
+
+listener = PressListener()
 
 
 async def _run(*args: str) -> str:
@@ -34,6 +158,8 @@ def _parse(path: str, text: str) -> dict | None:
             info["model"] = val
         elif key == "power supply":
             info["power_supply"] = val == "yes"
+        elif key == "native-path":
+            info["native_path"] = val
         elif key == "serial":
             info["serial"] = val
         elif key == "state":
@@ -64,6 +190,35 @@ def _parse(path: str, text: str) -> dict | None:
 
 
 class Plugin:
+    async def start_listening(self, events: list[str]) -> None:
+        listener.start(events)
+
+    async def stop_listening(self) -> None:
+        listener.stop()
+
+    async def who_pressed(self) -> str | None:
+        return listener.recent(1.0)
+
+    async def wait_for_press(self, events: list[str], timeout: int) -> str | None:
+        started = not listener.active
+        if started:
+            listener.start(events)
+        try:
+            return await listener.wait(float(timeout))
+        finally:
+            if started:
+                listener.stop()
+
+    async def rumble(self, event: str) -> bool:
+        if not re.fullmatch(r"/dev/input/event\d+", event):
+            return False
+        try:
+            await asyncio.get_running_loop().run_in_executor(None, _rumble, event)
+            return True
+        except Exception as e:
+            decky.logger.error(f"rumble failed on {event}: {e}")
+            return False
+
     async def get_batteries(self) -> list[dict]:
         upower = shutil.which("upower") or "/usr/bin/upower"
         try:
@@ -78,6 +233,8 @@ class Plugin:
         for p, t in zip(paths, texts):
             d = _parse(p, t)
             if d:
+                native = d.pop("native_path", None)
+                d["event"] = _find_event(native) if native else None
                 result.append(d)
         return result
 
@@ -85,4 +242,5 @@ class Plugin:
         decky.logger.info("UPower Batteries loaded")
 
     async def _unload(self):
+        listener.stop()
         decky.logger.info("UPower Batteries unloaded")

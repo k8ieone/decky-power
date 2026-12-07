@@ -1,5 +1,5 @@
 import { callable, definePlugin } from "@decky/api";
-import { PanelSection, PanelSectionRow, staticClasses } from "@decky/ui";
+import { Focusable, PanelSection, PanelSectionRow, staticClasses } from "@decky/ui";
 import { useEffect, useState } from "react";
 import { FaBatteryHalf } from "react-icons/fa";
 
@@ -12,6 +12,7 @@ interface Battery {
   coarse: boolean;
   level?: string;
   serial?: string;
+  event?: string | null;
 }
 
 // Steam's internal EControllerType values, used to pick the toast icon.
@@ -52,6 +53,118 @@ function trackedBySteam(b: Battery): boolean {
   );
 }
 
+function family(b: Battery): string | null {
+  const m = b.model.toLowerCase();
+  if (m.includes("360")) return "45e-2a1-";
+  if (m.includes("xbox")) return "45e-2d1-";
+  return null;
+}
+
+const steamList = (): any[] => (window as any).ControllerStore?.m_controllerList ?? [];
+const upKey = (b: Battery) => b.serial ?? b.path;
+
+// UPower device key -> Steam controller serial, learned when a pad connects.
+const pairs = new Map<string, string>();
+let seenUp: Set<string> | null = null;
+let seenSteam: Set<string> | null = null;
+let pendingUp: Battery[] = [];
+let pendingSteam: string[] = [];
+
+// Pads that appear in UPower and in Steam around the same time are paired up.
+// Anything already connected when the plugin starts keeps the ordered guess.
+function learnPairs(all: Battery[]) {
+  const steam = steamList();
+  const steamSerials = new Set<string>(steam.map((c) => String(c.strSerialNumber)));
+  const ups = all.filter((b) => family(b) !== null);
+  const upKeys = new Set(ups.map(upKey));
+
+  if (seenUp === null || seenSteam === null) {
+    seenUp = upKeys;
+    seenSteam = steamSerials;
+    return;
+  }
+  for (const b of ups) {
+    if (!seenUp.has(upKey(b))) pendingUp.push(b);
+  }
+  for (const s of steamSerials) {
+    if (!seenSteam.has(s) && /^45e-2/i.test(s)) pendingSteam.push(s);
+  }
+  seenUp = upKeys;
+  seenSteam = steamSerials;
+
+  pendingUp = pendingUp.filter((b) => upKeys.has(upKey(b)));
+  pendingSteam = pendingSteam.filter((s) => steamSerials.has(s));
+  for (const k of [...pairs.keys()]) {
+    if (!upKeys.has(k) || !steamSerials.has(pairs.get(k)!)) pairs.delete(k);
+  }
+
+  // Pair per family when exactly one new device is waiting on each side.
+  for (const fam of ["45e-2a1-", "45e-2d1-"]) {
+    const u = pendingUp.filter((b) => family(b) === fam);
+    const s = pendingSteam.filter((x) => x.toLowerCase().startsWith(fam));
+    if (u.length === 1 && s.length === 1) {
+      pairs.set(upKey(u[0]), s[0]);
+      pendingUp = pendingUp.filter((b) => b !== u[0]);
+      pendingSteam = pendingSteam.filter((x) => x !== s[0]);
+    }
+  }
+}
+
+// DualSense: matched by MAC. Xbox pads: the pairing learned on connect, or
+// otherwise the vendor/product prefix in Steam's serials, matched in order.
+function steamIndexFor(b: Battery, all: Battery[]): number | null {
+  const list = steamList();
+  const serial = (b.serial ?? "").toLowerCase().replace(/[^0-9a-f]/g, "");
+  if (serial) {
+    const byMac = list.find((c) =>
+      (c.vecMacAddrs ?? []).some(
+        (m: any) => String(m).toLowerCase().replace(/[^0-9a-f]/g, "") === serial
+      )
+    );
+    if (byMac) return byMac.nControllerIndex;
+  }
+  const paired = pairs.get(upKey(b));
+  if (paired) {
+    const c = list.find((x) => String(x.strSerialNumber) === paired);
+    if (c) return c.nControllerIndex;
+  }
+  const fam = family(b);
+  if (!fam) return null;
+  const taken = new Set(
+    all
+      .filter((o) => o.path !== b.path)
+      .map((o) => pairs.get(upKey(o)))
+      .filter(Boolean)
+  );
+  const cands = list
+    .filter((c) => String(c.strSerialNumber ?? "").toLowerCase().startsWith(fam))
+    .filter((c) => !taken.has(String(c.strSerialNumber)))
+    .sort((x, y) => x.nControllerIndex - y.nControllerIndex);
+  if (cands.length === 0) return null;
+  const group = all
+    .filter((o) => family(o) === fam && !pairs.has(upKey(o)))
+    .sort((x, y) => x.path.localeCompare(y.path));
+  const pos = Math.max(0, group.findIndex((o) => o.path === b.path));
+  return (cands[pos] ?? cands[0]).nControllerIndex;
+}
+
+async function identify(b: Battery, all: Battery[]) {
+  if (b.event) {
+    try {
+      if (await rumble(b.event)) return;
+    } catch (e) {
+      console.error("UPower Batteries: rumble failed", e);
+    }
+  }
+  const idx = steamIndexFor(b, all);
+  if (idx === null) return;
+  try {
+    (window as any).SteamClient.Input.IdentifyController(idx);
+  } catch (e) {
+    console.error("UPower Batteries: identify failed", e);
+  }
+}
+
 function checkLowBattery(batteries: Battery[]) {
   const store = (window as any).NotificationStore;
   for (const b of batteries) {
@@ -83,9 +196,132 @@ const LEVELS: Record<string, string> = {
 };
 
 const getBatteries = callable<[], Battery[]>("get_batteries");
+const rumble = callable<[string], boolean>("rumble");
+const startListening = callable<[string[]], void>("start_listening");
+const stopListening = callable<[], void>("stop_listening");
+const whoPressed = callable<[], string | null>("who_pressed");
+const waitForPress = callable<[string[], number], string | null>("wait_for_press");
+
+function formatLevel(b: Battery): string {
+  const state = b.state === "charging" ? " ⚡" : "";
+  if (b.coarse) {
+    const label = LEVELS[b.level ?? ""] ?? b.level;
+    const hint = b.percentage !== undefined ? ` (~${Math.round(b.percentage)}%)` : "";
+    return `${label}${hint}${state}`;
+  }
+  return `${b.percentage !== undefined ? `${Math.round(b.percentage)}%` : ""}${state}`;
+}
+
+function DeviceRow({
+  battery,
+  matched,
+  onSelect,
+}: {
+  battery: Battery;
+  matched: boolean;
+  onSelect: () => void;
+}) {
+  const [focused, setFocused] = useState(false);
+  return (
+    <Focusable
+      onActivate={onSelect}
+      onGamepadFocus={() => setFocused(true)}
+      onGamepadBlur={() => setFocused(false)}
+      style={{
+        display: "flex",
+        justifyContent: "space-between",
+        alignItems: "center",
+        width: "100%",
+        boxSizing: "border-box",
+        padding: "8px 12px",
+        marginBottom: "4px",
+        borderRadius: "4px",
+        background: matched
+          ? "rgba(26, 159, 255, 0.35)"
+          : focused
+            ? "rgba(255, 255, 255, 0.22)"
+            : "rgba(255, 255, 255, 0.06)",
+        outline: focused ? "2px solid rgba(255, 255, 255, 0.8)" : "2px solid transparent",
+        borderLeft: matched ? "4px solid #1a9fff" : "4px solid transparent",
+        transition: "background 0.1s, outline-color 0.1s",
+      }}
+    >
+      <span>{battery.model}</span>
+      <span
+        style={{
+          marginLeft: "12px",
+          textAlign: "right",
+          whiteSpace: "nowrap",
+          flexShrink: 0,
+          fontVariantNumeric: "tabular-nums",
+        }}
+      >
+        {formatLevel(battery)}
+      </span>
+    </Focusable>
+  );
+}
+
+function FindMyControllerButton({
+  events,
+  onFound,
+}: {
+  events: string[];
+  onFound: (event: string) => void;
+}) {
+  const [focused, setFocused] = useState(false);
+  const [waiting, setWaiting] = useState(false);
+
+  // The listener only runs while this button has focus, so presses made to
+  // navigate the rest of the list never count.
+  const start = () => {
+    setFocused(true);
+    startListening(events).catch((e) => console.error("UPower Batteries:", e));
+  };
+  const stop = () => {
+    setFocused(false);
+    stopListening().catch((e) => console.error("UPower Batteries:", e));
+  };
+  useEffect(() => () => void stopListening().catch(() => {}), []);
+
+  const activate = async () => {
+    if (waiting) return;
+    try {
+      let found = await whoPressed();
+      if (!found) {
+        setWaiting(true);
+        found = await waitForPress(events, 10);
+      }
+      if (found) onFound(found);
+    } catch (e) {
+      console.error("UPower Batteries:", e);
+    } finally {
+      setWaiting(false);
+    }
+  };
+
+  return (
+    <Focusable
+      onActivate={activate}
+      onGamepadFocus={start}
+      onGamepadBlur={stop}
+      style={{
+        padding: "10px 12px",
+        marginBottom: "8px",
+        borderRadius: "4px",
+        textAlign: "center",
+        background: focused ? "rgba(255, 255, 255, 0.22)" : "rgba(255, 255, 255, 0.1)",
+        outline: focused ? "2px solid rgba(255, 255, 255, 0.8)" : "2px solid transparent",
+      }}
+    >
+      {waiting ? "Press any button on your controller…" : "The one I'm holding"}
+    </Focusable>
+  );
+}
 
 function Content() {
   const [batteries, setBatteries] = useState<Battery[] | null>(null);
+  const [matched, setMatched] = useState<string | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -111,43 +347,34 @@ function Content() {
       {batteries?.length === 0 && (
         <PanelSectionRow>No device batteries found</PanelSectionRow>
       )}
+      {!!batteries?.some((b) => b.event) && (
+        <PanelSectionRow>
+          <FindMyControllerButton
+            events={batteries.flatMap((b) => (b.event ? [b.event] : []))}
+            onFound={(event) => {
+              setMatched(event);
+              const hit = batteries.find((b) => b.event === event);
+              if (hit) identify(hit, batteries);
+            }}
+          />
+        </PanelSectionRow>
+      )}
       {batteries?.map((b) => (
         <PanelSectionRow key={b.path}>
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              width: "100%",
-              boxSizing: "border-box",
-              padding: "8px 12px",
-              marginBottom: "4px",
-              borderRadius: "4px",
-              background: "rgba(255, 255, 255, 0.06)",
-            }}
-          >
-            <span>{b.model}</span>
-            <span
-              style={{
-                marginLeft: "12px",
-                textAlign: "right",
-                whiteSpace: "nowrap",
-                flexShrink: 0,
-                fontVariantNumeric: "tabular-nums",
-              }}
-            >
-              {b.coarse
-                ? `${LEVELS[b.level ?? ""] ?? b.level}${
-                    b.percentage !== undefined ? ` (~${Math.round(b.percentage)}%)` : ""
-                  }`
-                : b.percentage !== undefined
-                  ? `${Math.round(b.percentage)}%`
-                  : ""}
-              {b.state === "charging" ? " ⚡" : ""}
-            </span>
-          </div>
+          <DeviceRow
+            battery={b}
+            matched={!!b.event && b.event === matched}
+            onSelect={() => identify(b, batteries)}
+          />
         </PanelSectionRow>
       ))}
+      {!!batteries?.length && (
+        <PanelSectionRow>
+          <div style={{ fontSize: "12px", opacity: 0.6 }}>
+            Select a device to make it rumble briefly.
+          </div>
+        </PanelSectionRow>
+      )}
     </PanelSection>
   );
 }
@@ -155,13 +382,15 @@ function Content() {
 export default definePlugin(() => {
   const poll = async () => {
     try {
-      checkLowBattery(await getBatteries());
+      const all = await getBatteries();
+      learnPairs(all);
+      checkLowBattery(all);
     } catch (e) {
       console.error("UPower Batteries:", e);
     }
   };
   poll();
-  const id = setInterval(poll, 30000);
+  const id = setInterval(poll, 5000);
 
   return {
     name: "UPower Batteries",
