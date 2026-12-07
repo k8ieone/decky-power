@@ -113,9 +113,29 @@ function Content() {
       )}
       {batteries?.map((b) => (
         <PanelSectionRow key={b.path}>
-          <div style={{ display: "flex", justifyContent: "space-between", width: "100%" }}>
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              width: "100%",
+              boxSizing: "border-box",
+              padding: "8px 12px",
+              marginBottom: "4px",
+              borderRadius: "4px",
+              background: "rgba(255, 255, 255, 0.06)",
+            }}
+          >
             <span>{b.model}</span>
-            <span>
+            <span
+              style={{
+                marginLeft: "12px",
+                textAlign: "right",
+                whiteSpace: "nowrap",
+                flexShrink: 0,
+                fontVariantNumeric: "tabular-nums",
+              }}
+            >
               {b.coarse
                 ? `${LEVELS[b.level ?? ""] ?? b.level}${
                     b.percentage !== undefined ? ` (~${Math.round(b.percentage)}%)` : ""
