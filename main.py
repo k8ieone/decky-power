@@ -19,19 +19,39 @@ def _has_ff(event: str) -> bool:
         return False
 
 
-def _find_event(native_path: str) -> str | None:
-    """Follow the power supply's sysfs parent down to a force-feedback input node."""
-    base = os.path.realpath(f"/sys/class/power_supply/{native_path}/device")
-    if not os.path.isdir(base):
-        return None
+def _ff_events_under(base: str, max_depth: int) -> list[str]:
+    found = []
     root_depth = base.rstrip("/").count("/")
     for dirpath, dirnames, _ in os.walk(base):
-        if dirpath.count("/") - root_depth >= 3:
+        if dirpath.count("/") - root_depth >= max_depth:
             dirnames[:] = []
         for d in dirnames:
             if re.fullmatch(r"event\d+", d) and _has_ff(d):
-                return f"/dev/input/{d}"
-    return None
+                found.append(f"/dev/input/{d}")
+    return found
+
+
+def _find_event(native_path: str) -> str | None:
+    """Find the force-feedback input node belonging to a power supply.
+
+    First look below the power supply's own parent. Some pads report their
+    battery on a different USB interface than their gamepad (for example HID
+    battery reports), so otherwise fall back to the enclosing USB device, but
+    only when it holds exactly one such node.
+    """
+    base = os.path.realpath(f"/sys/class/power_supply/{native_path}/device")
+    if not os.path.isdir(base):
+        return None
+    direct = _ff_events_under(base, 3)
+    if direct:
+        return direct[0]
+    usb = base
+    while usb != "/" and not os.path.exists(os.path.join(usb, "idVendor")):
+        usb = os.path.dirname(usb)
+    if usb == "/":
+        return None
+    nodes = _ff_events_under(usb, 6)
+    return nodes[0] if len(nodes) == 1 else None
 
 
 def _rumble(path: str, ms: int = 400) -> None:
